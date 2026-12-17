@@ -1,0 +1,2114 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>TOWER HEIST 3D - SKYSCRAPER EDITION</title>
+  <style>
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background-color: #03060f;
+      font-family: system-ui, -apple-system, sans-serif;
+    }
+    #game-canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+      cursor: crosshair;
+      touch-action: none;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="game-canvas"></canvas>
+
+  <script>
+    // Fix for thirdworld.js WebGL2 GLSL ES 1.00 dFdx/dFdy derivative compilation error
+    (function patchThirdworldShaderCompatibility() {
+      const origGetContext = HTMLCanvasElement.prototype.getContext;
+      HTMLCanvasElement.prototype.getContext = function (type, attrs) {
+        const ctx = origGetContext.call(this, type, attrs);
+        if (ctx && (type === 'webgl2' || type === 'webgl' || type === 'experimental-webgl') && !ctx.__twPatched) {
+          ctx.__twPatched = true;
+          const isWebGL2 = (type === 'webgl2');
+          const hasDerivExt = !isWebGL2 && !!ctx.getExtension('OES_standard_derivatives');
+          const origShaderSource = ctx.shaderSource.bind(ctx);
+
+          ctx.shaderSource = function (shader, source) {
+            if (typeof source === 'string') {
+              if (isWebGL2 && !source.trimStart().startsWith('#version')) {
+                const shaderType = ctx.getShaderParameter(shader, ctx.SHADER_TYPE);
+                let s = source
+                  .replace(/#extension\s+GL_OES_standard_derivatives\s*:\s*enable\s*\n?/g, '')
+                  .replace(/\btexture2D\b/g, 'texture');
+                if (shaderType === ctx.VERTEX_SHADER) {
+                  s = s.replace(/\battribute\b/g, 'in').replace(/\bvarying\b/g, 'out');
+                  source = '#version 300 es\n' + s;
+                } else if (shaderType === ctx.FRAGMENT_SHADER) {
+                  s = s.replace(/\bvarying\b/g, 'in').replace(/\bgl_FragColor\b/g, 'twFragColor');
+                  source = '#version 300 es\nprecision highp float;\nout vec4 twFragColor;\n' + s;
+                }
+              } else if (!isWebGL2 && source.includes('HAS_DERIVATIVES')) {
+                if (hasDerivExt) {
+                  source = source.replace(/#extension\s+GL_OES_standard_derivatives\s*:\s*enable\s*\n?/g, '');
+                  source = '#extension GL_OES_standard_derivatives : enable\n' + source;
+                } else {
+                  source = source.replace(/#define\s+HAS_DERIVATIVES\s+1\s*\n?/g, '');
+                }
+              }
+            }
+            return origShaderSource(shader, source);
+          };
+        }
+        return ctx;
+      };
+    })();
+  </script>
+
+  <script type="module">
+    import { TW } from './thirdworld.js';
+
+    // ============================================================================
+    // CONSTANTS & GAME STATES
+    // ============================================================================
+    const STATE = {
+      ELEVATOR_OPEN: 0,
+      EXPLORE: 1,
+      ELEVATOR_CLOSING: 2,
+      UPGRADE_SELECT: 3,
+      GAMEOVER: 4
+    };
+
+    const STORAGE_BEST_KEY = 'tower_heist_3d_skyscraper_best_v2';
+
+    // Pre-allocated Zero-GC scratch variables
+    const _scratchVecA = new TW.Vector3();
+    const _scratchVecB = new TW.Vector3();
+    const _scratchVecC = new TW.Vector3();
+    const _scratchQuat = new TW.Quaternion();
+    const _scratchEuler = new TW.Euler();
+    const _scratchScale = new TW.Vector3(1, 1, 1);
+    const _scratchMat4 = new TW.Matrix4();
+    const _scratchRay = new TW.Ray();
+    const _groundPlane = new TW.Plane(new TW.Vector3(0, 1, 0), -1.0);
+    const _camOffset = new TW.Vector3(0, 16.5, 13.5);
+    const _camDesired = new TW.Vector3();
+    const _camLookDesired = new TW.Vector3();
+    const _navBounds = new TW.BoundingBox3(new TW.Vector3(-68, -2, -68), new TW.Vector3(68, 8, 68));
+
+    // ============================================================================
+    // PROCEDURAL SKYSCRAPER ARCHITECTURE TEXTURES (Canvas2D -> TW.Texture3D)
+    // ============================================================================
+    function createMarbleFloorTexture() {
+      const c = document.createElement('canvas');
+      c.width = 512;
+      c.height = 512;
+      const ctx = c.getContext('2d');
+
+      const grad = ctx.createLinearGradient(0, 0, 512, 512);
+      grad.addColorStop(0, '#131b2e');
+      grad.addColorStop(0.5, '#1b2640');
+      grad.addColorStop(1, '#0f1626');
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, 512, 512);
+
+      ctx.strokeStyle = 'rgba(130, 180, 255, 0.09)';
+      ctx.lineWidth = 2;
+      for (let i = 0; i < 18; i++) {
+        ctx.beginPath();
+        let x = (i * 73) % 512;
+        let y = 0;
+        ctx.moveTo(x, y);
+        while (y < 512) {
+          y += 32;
+          x += Math.sin(y * 0.03 + i) * 18;
+          ctx.lineTo(x, y);
+        }
+        ctx.stroke();
+      }
+
+      ctx.strokeStyle = 'rgba(255, 205, 85, 0.38)';
+      ctx.lineWidth = 3;
+      ctx.strokeRect(4, 4, 504, 504);
+      ctx.strokeRect(256, 4, 252, 252);
+      ctx.strokeRect(4, 256, 252, 252);
+
+      ctx.strokeStyle = 'rgba(56, 189, 248, 0.32)';
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(16, 16, 228, 228);
+      ctx.strokeRect(268, 268, 228, 228);
+
+      return TW.Texture3D.fromCanvas(c);
+    }
+
+    function createSkyscraperWallTexture() {
+      const c = document.createElement('canvas');
+      c.width = 512;
+      c.height = 512;
+      const ctx = c.getContext('2d');
+
+      ctx.fillStyle = '#0a101d';
+      ctx.fillRect(0, 0, 512, 512);
+
+      ctx.fillStyle = '#1e293b';
+      ctx.fillRect(0, 0, 22, 512);
+      ctx.fillRect(490, 0, 22, 512);
+      ctx.fillRect(248, 0, 16, 512);
+
+      for (let row = 0; row < 3; row++) {
+        const y = 26 + row * 160;
+        const winGrad = ctx.createLinearGradient(0, y, 0, y + 118);
+        winGrad.addColorStop(0, '#38bdf8');
+        winGrad.addColorStop(0.18, '#1d4ed8');
+        winGrad.addColorStop(0.55, '#0f294a');
+        winGrad.addColorStop(1, '#081426');
+        ctx.fillStyle = winGrad;
+        ctx.fillRect(26, y, 218, 118);
+        ctx.fillRect(268, y, 218, 118);
+
+        ctx.fillStyle = 'rgba(7, 13, 25, 0.55)';
+        for (let b = 0; b < 5; b++) {
+          ctx.fillRect(26, y + b * 12, 218, 4);
+          ctx.fillRect(268, y + b * 12, 218, 4);
+        }
+
+        ctx.fillStyle = '#0f172a';
+        ctx.fillRect(96, y, 6, 118);
+        ctx.fillRect(170, y, 6, 118);
+        ctx.fillRect(338, y, 6, 118);
+        ctx.fillRect(412, y, 6, 118);
+
+        ctx.fillStyle = row === 1 ? '#fbbf24' : '#38bdf8';
+        ctx.fillRect(24, y + 120, 464, 4);
+      }
+
+      return TW.Texture3D.fromCanvas(c);
+    }
+
+    function createMetropolisFacadeTexture() {
+      const c = document.createElement('canvas');
+      c.width = 512;
+      c.height = 1024;
+      const ctx = c.getContext('2d');
+
+      ctx.fillStyle = '#070c18';
+      ctx.fillRect(0, 0, 512, 1024);
+
+      ctx.fillStyle = '#111a2e';
+      for (let x = 0; x < 512; x += 64) {
+        ctx.fillRect(x, 0, 10, 1024);
+      }
+
+      const cols = 8;
+      const rows = 28;
+      const padX = 12;
+      const padY = 8;
+      const cellW = 512 / cols;
+      const cellH = 1024 / rows;
+
+      for (let r = 0; r < rows; r++) {
+        const isSkyLobby = (r % 7 === 0);
+        for (let col = 0; col < cols; col++) {
+          const wx = col * cellW + padX;
+          const wy = r * cellH + padY;
+          const ww = cellW - padX * 1.5;
+          const wh = cellH - padY * 1.6;
+
+          const hash = Math.sin(r * 19.31 + col * 47.17) * 43758.5453;
+          const rnd = hash - Math.floor(hash);
+
+          if (isSkyLobby) {
+            ctx.fillStyle = '#38bdf8';
+            ctx.fillRect(wx, wy, ww, wh);
+          } else if (rnd > 0.42) {
+            ctx.fillStyle = rnd > 0.76 ? '#fde68a' : (rnd > 0.58 ? '#7dd3fc' : '#eab308');
+            ctx.fillRect(wx, wy, ww, wh);
+          } else {
+            ctx.fillStyle = '#0d182d';
+            ctx.fillRect(wx, wy, ww, wh);
+          }
+        }
+      }
+
+      return TW.Texture3D.fromCanvas(c);
+    }
+
+    function createElevatorDoorTexture() {
+      const c = document.createElement('canvas');
+      c.width = 256;
+      c.height = 512;
+      const ctx = c.getContext('2d');
+
+      const grad = ctx.createLinearGradient(0, 0, 256, 512);
+      grad.addColorStop(0, '#334155');
+      grad.addColorStop(0.5, '#64748b');
+      grad.addColorStop(1, '#1e293b');
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, 256, 512);
+
+      ctx.fillStyle = 'rgba(255,255,255,0.08)';
+      ctx.beginPath();
+      ctx.moveTo(0, 100);
+      ctx.lineTo(256, 260);
+      ctx.lineTo(256, 340);
+      ctx.lineTo(0, 180);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.strokeStyle = '#fbbf24';
+      ctx.lineWidth = 6;
+      ctx.strokeRect(14, 14, 228, 484);
+
+      ctx.strokeStyle = '#38bdf8';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(26, 26, 204, 460);
+
+      return TW.Texture3D.fromCanvas(c);
+    }
+
+    // ============================================================================
+    // MAIN APPLICATION CONTROLLER
+    // ============================================================================
+    class TowerHeistGame {
+      constructor(canvas) {
+        this.canvas = canvas;
+        this.game = new TW.Game(canvas, {
+          shadows: true,
+          shadowMapSize: 2048,
+          clearColor: 0x040711
+        });
+
+        // Ensure canvas receives keyboard focus immediately on click/load
+        canvas.tabIndex = 0;
+        canvas.focus();
+        canvas.addEventListener('pointerdown', () => canvas.focus());
+
+        // High-Impact Post-Processing
+        this.game.renderer.enablePostProcessing({
+          bloom: { enabled: true, threshold: 0.65, intensity: 0.85, iterations: 3 },
+          fxaa: { enabled: true },
+          vignette: { enabled: true, intensity: 0.34, smoothness: 0.48 },
+          colorGrading: { enabled: true, exposure: 1.08, contrast: 1.08, saturation: 1.16 }
+        });
+
+        // Procedural Textures & Normal Maps
+        const marbleTex = createMarbleFloorTexture();
+        const wallTex = createSkyscraperWallTexture();
+        const facadeTex = createMetropolisFacadeTexture();
+        const elevDoorTex = createElevatorDoorTexture();
+        const noiseHeight = TW.Texture3D.createNoise(128, 1.5);
+        const marbleNormal = TW.Texture3D.createNormalFromHeight(noiseHeight, 1.4);
+
+        // Shared Geometries & Luxury PBR Materials
+        this.shared = {
+          // Articulated Phantom Thief Player Parts
+          playerTorsoGeom: TW.createBox(0.62, 0.78, 0.38),
+          playerHeadGeom: TW.createSphere(0.3, 16, 12),
+          playerHatBrimGeom: TW.createCylinder(0.46, 0.48, 0.06, 16),
+          playerHatCrownGeom: TW.createCylinder(0.24, 0.28, 0.24, 16),
+          visorGeom: TW.createBox(0.48, 0.14, 0.22),
+          scarfGeom: TW.createBox(0.58, 0.18, 0.56),
+          capeGeom: TW.createBox(0.68, 0.88, 0.08),
+          limbArmGeom: TW.createBox(0.2, 0.58, 0.2),
+          limbLegGeom: TW.createBox(0.22, 0.64, 0.24),
+          blasterGeom: TW.createCylinder(0.07, 0.09, 0.58, 10),
+
+          // Articulated Security Mech Guard Parts
+          enemyBodyGeom: TW.createCylinder(0.38, 0.52, 1.05, 16),
+          enemyHeadGeom: TW.createSphere(0.38, 16, 12),
+          enemyEyeGeom: TW.createBox(0.56, 0.16, 0.26),
+          enemyRingGeom: TW.createTorus(0.58, 0.05, 10, 24),
+          enemyShoulderGeom: TW.createSphere(0.22, 10, 8),
+          enemyArmGeom: TW.createBox(0.18, 0.65, 0.22),
+          enemyClawGeom: TW.createCone(0.12, 0.32, 8),
+          enemyLegGeom: TW.createBox(0.22, 0.55, 0.26),
+
+          // Treasures, Pedestals & Glass Cases
+          treasureDiamondGeom: TW.createPolyhedron('octahedron', 0.52, 0),
+          treasureCoreGeom: TW.createTorus(0.38, 0.08, 10, 24),
+          pedestalGeom: TW.createCylinder(0.65, 0.8, 0.45, 16),
+          glassGeom: TW.createBox(1.55, 1.95, 1.55),
+          bulletGeom: TW.createSphere(0.22, 12, 10),
+
+          // Skyscraper Architecture Props
+          elevFloorGeom: TW.createBox(3.9, 0.22, 3.9),
+          elevWallGeom: TW.createBox(4.1, 4.2, 0.32),
+          elevDoorGeom: TW.createBox(1.9, 3.9, 0.26),
+          elevHeaderGeom: TW.createBox(4.2, 0.55, 0.55),
+          pillarGeom: TW.createCylinder(0.32, 0.38, 4.2, 12),
+
+          hBeamColGeom: TW.createBox(0.55, 4.4, 0.55),
+          ceilingGirderGeom: TW.createBox(4.0, 0.32, 0.36),
+          outerCurtainGlassGeom: TW.createBox(118, 4.6, 0.4),
+          outerSteelMullionGeom: TW.createBox(0.45, 4.8, 0.65),
+          outerTerraceFloorGeom: TW.createBox(128, 0.6, 128),
+          towerLowerShaftGeom: TW.createBox(116, 85, 116),
+
+          cityTowerGeom: TW.createBox(1, 1, 1),
+          windowStripGeom: TW.createBox(1, 1, 1),
+          rooftopSpireGeom: TW.createCylinder(0.08, 0.35, 1, 8),
+          aircraftBeaconGeom: TW.createSphere(0.65, 10, 8),
+
+          // PBR Materials
+          playerSuitMat: new TW.Material3D({
+            baseColor: 0x0f172a, emissive: 0x061630, rimColor: 0x38bdf8, rimPower: 2.2,
+            roughness: 0.25, metallic: 0.75
+          }),
+          playerVisorMat: new TW.Material3D({
+            baseColor: 0x00ffff, emissive: 0x00d8ff, unlit: true
+          }),
+          playerScarfMat: new TW.Material3D({
+            baseColor: 0x0284c7, emissive: 0x0369a1, rimColor: 0x7dd3fc, roughness: 0.4, metallic: 0.3
+          }),
+          playerCapeMat: new TW.Material3D({
+            baseColor: 0x1d4ed8, emissive: 0x0c2461, rimColor: 0x60a5fa, roughness: 0.45, metallic: 0.2
+          }),
+
+          enemyBodyMat: new TW.Material3D({
+            baseColor: 0x1e2430, emissive: 0x1a050a, rimColor: 0xff2a55, rimPower: 2.0,
+            roughness: 0.28, metallic: 0.85
+          }),
+          enemyLimbMat: new TW.Material3D({
+            baseColor: 0x334155, emissive: 0x18080c, rimColor: 0xf43f5e, rimPower: 2.2,
+            roughness: 0.32, metallic: 0.9
+          }),
+          enemyEyeMat: new TW.Material3D({
+            baseColor: 0xff1e42, emissive: 0xff0a30, unlit: true
+          }),
+          enemyRingMat: new TW.Material3D({
+            baseColor: 0xf43f5e, emissive: 0xbe123c, unlit: true
+          }),
+
+          treasureGoldMat: new TW.Material3D({
+            baseColor: 0xffd700, emissive: 0x996500, rimColor: 0xfff59d, rimPower: 1.8,
+            roughness: 0.14, metallic: 0.96
+          }),
+          treasureCyanMat: new TW.Material3D({
+            baseColor: 0x00f5d4, emissive: 0x008b74, rimColor: 0xa7f3d0, rimPower: 1.8,
+            roughness: 0.12, metallic: 0.92
+          }),
+          pedestalMat: new TW.Material3D({
+            baseColor: 0x1e293b, emissive: 0x090d16, rimColor: 0xfbbf24,
+            roughness: 0.3, metallic: 0.85
+          }),
+          glassMat: new TW.Material3D({
+            baseColor: 0x7dd3fc, emissive: 0x0c4a6e, rimColor: 0xe0f2fe, rimPower: 1.5,
+            opacity: 0.34, transparent: true, roughness: 0.08, metallic: 0.25
+          }),
+          bulletMat: new TW.Material3D({
+            baseColor: 0x38bdf8, emissive: 0x00e5ff, unlit: true
+          }),
+
+          elevFloorLockedMat: new TW.Material3D({
+            baseColor: 0x334155, emissive: 0x1e1b18, rimColor: 0xf59e0b, roughness: 0.4, metallic: 0.7
+          }),
+          elevFloorReadyMat: new TW.Material3D({
+            baseColor: 0x10b981, emissive: 0x059669, rimColor: 0x6ee7b7, roughness: 0.25, metallic: 0.6
+          }),
+          elevWallMat: new TW.Material3D({
+            baseColor: 0x0f172a, emissive: 0x060913, rimColor: 0xfbbf24, roughness: 0.3, metallic: 0.85
+          }),
+          elevDoorMat: new TW.Material3D({
+            baseColor: 0xffffff, emissive: 0x0c192c, rimColor: 0x38bdf8,
+            roughness: 0.25, metallic: 0.88
+          }).setAlbedoMap(elevDoorTex),
+
+          floorMat: new TW.Material3D({
+            baseColor: 0xffffff, roughness: 0.22, metallic: 0.45
+          }).setAlbedoMap(marbleTex).setNormalMap(marbleNormal, 0.8),
+
+          wallMat: new TW.Material3D({
+            baseColor: 0xffffff, emissive: 0x091326, roughness: 0.28, metallic: 0.7
+          }).setAlbedoMap(wallTex),
+
+          pillarMat: new TW.Material3D({
+            baseColor: 0x1e293b, emissive: 0x091122, rimColor: 0xfbbf24, rimPower: 2.5,
+            roughness: 0.24, metallic: 0.9
+          }),
+
+          steelBeamMat: new TW.Material3D({
+            baseColor: 0x1e293b, emissive: 0x080f1e, rimColor: 0x38bdf8, rimPower: 2.2,
+            roughness: 0.28, metallic: 0.92
+          }),
+          outerCurtainGlassMat: new TW.Material3D({
+            baseColor: 0x38bdf8, emissive: 0x07213d, rimColor: 0x7dd3fc, rimPower: 1.4,
+            opacity: 0.24, transparent: true, roughness: 0.06, metallic: 0.4, receiveShadow: false
+          }),
+          towerShaftMat: new TW.Material3D({
+            baseColor: 0xffffff, emissive: 0x142442, roughness: 0.35, metallic: 0.75, receiveShadow: false
+          }).setAlbedoMap(facadeTex).setUvScale(4, 3),
+
+          cityTowerMat: new TW.Material3D({
+            baseColor: 0xffffff, emissive: 0x182b4d, rimColor: 0x38bdf8, rimPower: 2.2,
+            roughness: 0.3, metallic: 0.85, receiveShadow: false, castShadow: false
+          }).setAlbedoMap(facadeTex),
+
+          cityCrownMat: new TW.Material3D({
+            baseColor: 0x38bdf8, emissive: 0x0ea5e9, unlit: true, receiveShadow: false, castShadow: false
+          }),
+          beaconRedMat: new TW.Material3D({
+            baseColor: 0xff1e42, emissive: 0xff0a30, unlit: true, receiveShadow: false, castShadow: false
+          })
+        };
+
+        // Font & UI Setup
+        const gl = this.game.renderer.gl;
+        this.font = new TW.BitmapFont3D(gl, { atlasSize: 2048, fontSize: 32 });
+        this.ui = new TW.UI3D(gl, this.font, { maxQuads: 2048 });
+
+        // Persistent Run Stats
+        this.bestScore = Number(localStorage.getItem(STORAGE_BEST_KEY) || 0);
+        this.state = STATE.ELEVATOR_OPEN;
+        this.floor = 1;
+        this.score = 0;
+        this.multiplier = 1.0;
+        this.hp = 100;
+        this.maxHp = 100;
+        this.treasuresCollectedFloor = 0;
+        this.treasuresTotalFloor = 0;
+        this.spottedThisFloor = false;
+        this.closeTimer = 3.0;
+        this.stateTimer = 0;
+        this.footstepTimer = 0;
+        this.alarmTimer = 0;
+        this.ambientDustTimer = 0;
+
+        // Player Upgradeable Stats
+        this.stats = {
+          moveSpeed: 9.5,
+          dashSpeed: 26.0,
+          dashCooldownMax: 1.35,
+          fireCooldownMax: 0.35,
+          bulletPierce: false,
+          stealthFactor: 1.0,
+          scoreBonusMult: 0.0,
+          shieldCharges: 0
+        };
+
+        // Runtime Cooldowns & Active Lists
+        this.dashCooldown = 0;
+        this.dashActiveTimer = 0;
+        this.fireCooldown = 0;
+        this.recoilTimer = 0;
+        this.invulnTimer = 0;
+        this.walkCycle = 0;
+
+        this.scene = null;
+        this.dungeon = null;
+        this.navGrid = null;
+        this.player = null;
+        this.playerRig = null;
+        this.controller = null;
+        this.playerTrail = null;
+        this.particles = null;
+        this.ambientParticles = null;
+        this.elevator = null;
+        this.treasures = [];
+        this.glassCases = [];
+        this.enemies = [];
+        this.bullets = [];
+        this.billboards = [];
+        this.skylineMeshes = [];
+
+        this._initHUD();
+        this._bindEvents();
+        this.startNewRun();
+        this.game.start();
+      }
+
+      _initHUD() {
+        const w = window.innerWidth;
+        const h = window.innerHeight;
+
+        this.hudTopPanel = this.ui.addPanel({
+          x: 14, y: 14, width: w - 28, height: 66,
+          color: [0.04, 0.07, 0.14, 0.85], borderColor: [0.95, 0.75, 0.25, 0.8]
+        });
+        this.lblFloor = this.ui.addLabel({ x: 32, y: 29, text: 'SKYSCRAPER 1F', fontSize: 23, color: [0.35, 0.92, 1.0, 1.0] });
+        this.lblScore = this.ui.addLabel({ x: 245, y: 29, text: 'SCORE: 0', fontSize: 23, color: [1.0, 0.88, 0.3, 1.0] });
+        this.lblMult = this.ui.addLabel({ x: 465, y: 31, text: 'x1.0', fontSize: 20, color: [0.35, 1.0, 0.65, 1.0] });
+        this.lblTreasure = this.ui.addLabel({ x: 550, y: 31, text: 'VAULT LOOT: 0/3', fontSize: 19, color: [1.0, 0.6, 0.25, 1.0] });
+
+        this.hpBar = this.ui.addHPBar({
+          x: w - 335, y: 28, width: 215, height: 28,
+          value: 100, max: 100, label: 'SUIT HP', fontSize: 14,
+          fillColor: [0.15, 0.85, 0.95, 1.0], borderColor: [0.95, 0.78, 0.3, 0.85]
+        });
+
+        this.btnMute = this.ui.addButton({
+          x: w - 105, y: 24, width: 80, height: 38,
+          text: 'SFX ON', fontSize: 14,
+          color: [0.1, 0.16, 0.28, 0.9], borderColor: [0.95, 0.78, 0.3, 0.8],
+          onClick: () => {
+            this.game.audio.muted = !this.game.audio.muted;
+            this.game.audio.setMasterVolume(this.game.audio.muted ? 0 : 1.0);
+            this.btnMute.text = this.game.audio.muted ? 'MUTED' : 'SFX ON';
+          }
+        });
+
+        this.lblControls = this.ui.addLabel({
+          x: w * 0.5, y: h - 32, align: 'center', fontSize: 15,
+          text: '[WASD / ARROWS] MOVE   [SHIFT] PHANTOM DASH   [CLICK / SPACE] PLASMA BLAST   [GOAL] STEAL 1+ GEM -> ELEVATOR',
+          color: [0.78, 0.88, 1.0, 0.88]
+        });
+
+        this.panelCountdown = this.ui.addPanel({
+          x: w * 0.5 - 205, y: 94, width: 410, height: 68,
+          color: [0.04, 0.24, 0.18, 0.92], borderColor: [0.2, 1.0, 0.65, 0.95], visible: false
+        });
+        this.lblCountdown = this.ui.addLabel({
+          x: w * 0.5, y: 113, align: 'center', fontSize: 26,
+          text: 'ELEVATOR CLOSING: 3.0s', color: [0.45, 1.0, 0.75, 1.0], visible: false
+        });
+
+        this.panelUpgrade = this.ui.addPanel({
+          x: w * 0.5 - 365, y: h * 0.5 - 155, width: 730, height: 310,
+          color: [0.04, 0.07, 0.15, 0.96], borderColor: [0.98, 0.78, 0.28, 0.95], visible: false
+        });
+        this.lblUpgradeTitle = this.ui.addLabel({
+          x: w * 0.5, y: h * 0.5 - 128, align: 'center', fontSize: 25,
+          text: 'ASCENDING TO NEXT FLOOR - SELECT MOD [1 / 2 / 3]', color: [1.0, 0.85, 0.35, 1.0], visible: false
+        });
+
+        this.upgradeButtons = [];
+        for (let i = 0; i < 3; i++) {
+          const btn = this.ui.addButton({
+            x: w * 0.5 - 335 + i * 228, y: h * 0.5 - 62, width: 214, height: 175,
+            text: '', fontSize: 16,
+            color: [0.09, 0.16, 0.3, 0.95], hoverColor: [0.16, 0.34, 0.58, 1.0],
+            borderColor: [0.38, 0.88, 1.0, 0.9], visible: false,
+            onClick: () => this._applyUpgradeChoice(i)
+          });
+          this.upgradeButtons.push(btn);
+        }
+
+        this.panelGameOver = this.ui.addPanel({
+          x: w * 0.5 - 245, y: h * 0.5 - 145, width: 490, height: 290,
+          color: [0.14, 0.04, 0.08, 0.96], borderColor: [1.0, 0.28, 0.38, 0.95], visible: false
+        });
+        this.lblGameOverTitle = this.ui.addLabel({
+          x: w * 0.5, y: h * 0.5 - 115, align: 'center', fontSize: 32,
+          text: 'SECURITY LOCKDOWN!', color: [1.0, 0.32, 0.42, 1.0], visible: false
+        });
+        this.lblGameOverStats = this.ui.addLabel({
+          x: w * 0.5, y: h * 0.5 - 48, align: 'center', fontSize: 20,
+          text: '', color: [1.0, 1.0, 1.0, 1.0], visible: false
+        });
+        this.btnRetry = this.ui.addButton({
+          x: w * 0.5 - 125, y: h * 0.5 + 58, width: 250, height: 54,
+          text: 'RETRY HEIST [SPACE]', fontSize: 19,
+          color: [0.78, 0.14, 0.25, 0.95], hoverColor: [0.96, 0.24, 0.35, 1.0],
+          borderColor: [1.0, 0.65, 0.7, 1.0], visible: false,
+          onClick: () => this.startNewRun()
+        });
+      }
+
+      _layoutHUD() {
+        const w = window.innerWidth;
+        const h = window.innerHeight;
+        this.hudTopPanel.width = w - 28;
+        this.hpBar.x = w - 335;
+        this.btnMute.x = w - 105;
+        this.lblControls.x = w * 0.5;
+        this.lblControls.y = h - 32;
+
+        this.panelCountdown.x = w * 0.5 - 205;
+        this.lblCountdown.x = w * 0.5;
+
+        this.panelUpgrade.x = w * 0.5 - 365;
+        this.panelUpgrade.y = h * 0.5 - 155;
+        this.lblUpgradeTitle.x = w * 0.5;
+        this.lblUpgradeTitle.y = h * 0.5 - 128;
+        for (let i = 0; i < 3; i++) {
+          this.upgradeButtons[i].x = w * 0.5 - 335 + i * 228;
+          this.upgradeButtons[i].y = h * 0.5 - 62;
+        }
+
+        this.panelGameOver.x = w * 0.5 - 245;
+        this.panelGameOver.y = h * 0.5 - 145;
+        this.lblGameOverTitle.x = w * 0.5;
+        this.lblGameOverTitle.y = h * 0.5 - 115;
+        this.lblGameOverStats.x = w * 0.5;
+        this.lblGameOverStats.y = h * 0.5 - 48;
+        this.btnRetry.x = w * 0.5 - 125;
+        this.btnRetry.y = h * 0.5 + 58;
+      }
+
+      _bindEvents() {
+        window.addEventListener('resize', () => this._layoutHUD());
+
+        document.addEventListener('visibilitychange', () => {
+          if (document.hidden) {
+            this.game.pause();
+            this.game.audio.setMasterVolume(0);
+          } else {
+            this.game.resume();
+            this.game.audio.setMasterVolume(this.game.audio.muted ? 0 : 1.0);
+          }
+        });
+
+        this.game.on('fixedUpdate', (dt) => this._update(dt));
+      }
+
+      startNewRun() {
+        this.floor = 1;
+        this.score = 0;
+        this.multiplier = 1.0;
+        this.hp = 100;
+        this.maxHp = 100;
+        this.stats = {
+          moveSpeed: 9.5,
+          dashSpeed: 26.0,
+          dashCooldownMax: 1.35,
+          fireCooldownMax: 0.35,
+          bulletPierce: false,
+          stealthFactor: 1.0,
+          scoreBonusMult: 0.0,
+          shieldCharges: 0
+        };
+
+        this._setGameOverVisible(false);
+        this._setUpgradeVisible(false);
+        this._setCountdownVisible(false);
+        this._buildFloor(this.floor);
+      }
+
+      _cleanupFloor() {
+        for (let i = 0; i < this.billboards.length; i++) {
+          this.billboards[i].dispose();
+        }
+        this.billboards.length = 0;
+
+        if (this.scene) {
+          if (this.scene.visionSensors) {
+            for (let i = 0; i < this.scene.visionSensors.length; i++) {
+              this.scene.visionSensors[i].dispose();
+            }
+            this.scene.visionSensors.length = 0;
+          }
+          if (this.scene.behaviorTrees) {
+            for (let i = 0; i < this.scene.behaviorTrees.length; i++) {
+              this.scene.behaviorTrees[i].dispose();
+            }
+            this.scene.behaviorTrees.length = 0;
+          }
+          for (let i = 0; i < this.scene.entities.length; i++) {
+            this.scene.entities[i].geometry = null;
+            this.scene.entities[i].material = null;
+          }
+          this.scene.dispose();
+        }
+
+        if (this.navGrid) {
+          this.navGrid.dispose();
+          this.navGrid = null;
+        }
+
+        this.treasures.length = 0;
+        this.glassCases.length = 0;
+        this.enemies.length = 0;
+        this.bullets.length = 0;
+        this.skylineMeshes.length = 0;
+        this.playerRig = null;
+      }
+
+      _buildSkyscraperArchitecture(scene, floorNum) {
+        const altShift = Math.min(0.28, floorNum * 0.018);
+        const sky = new TW.SkyDome3D({
+          radius: 260,
+          topColor: [0.02 + altShift * 0.25, 0.05 + altShift * 0.2, 0.16 + altShift],
+          horizonColor: [0.08 + altShift * 0.55, 0.18 + altShift * 0.4, 0.38],
+          bottomColor: [0.01, 0.02, 0.05],
+          sunColor: [0.45, 0.85, 1.0],
+          sunDirection: new TW.Vector3(-0.5, -0.35, -0.7),
+          sunSize: 0.008
+        });
+        scene.add(sky);
+
+        const lowerShaft = new TW.Entity3D(this.shared.towerLowerShaftGeom, this.shared.towerShaftMat, {
+          isStatic: true,
+          name: 'own_tower_lower_shaft'
+        });
+        lowerShaft.position.set(0, -43.0, 0);
+        lowerShaft.updateWorldMatrix(false);
+        scene.add(lowerShaft);
+
+        const terrace = new TW.Entity3D(this.shared.outerTerraceFloorGeom, this.shared.steelBeamMat, {
+          isStatic: true,
+          name: 'outer_terrace'
+        });
+        terrace.position.set(0, -0.55, 0);
+        terrace.updateWorldMatrix(false);
+        scene.add(terrace);
+
+        const perimDist = 58.0;
+        const wallConfigs = [
+          { x: 0, z: -perimDist, rotY: 0 },
+          { x: 0, z: perimDist, rotY: 0 },
+          { x: -perimDist, z: 0, rotY: Math.PI * 0.5 },
+          { x: perimDist, z: 0, rotY: Math.PI * 0.5 }
+        ];
+        for (let i = 0; i < 4; i++) {
+          const cfg = wallConfigs[i];
+          const glassPane = new TW.Entity3D(this.shared.outerCurtainGlassGeom, this.shared.outerCurtainGlassMat, { isStatic: true });
+          glassPane.position.set(cfg.x, 2.2, cfg.z);
+          glassPane.rotation.y = cfg.rotY;
+          glassPane.updateWorldMatrix(false);
+          scene.add(glassPane);
+        }
+
+        const mullionsPerSide = 20;
+        const totalMullions = mullionsPerSide * 4;
+        const mullions = new TW.InstancedMesh3D(this.shared.outerSteelMullionGeom, this.shared.steelBeamMat, totalMullions);
+        let mIdx = 0;
+        for (let i = 0; i < mullionsPerSide; i++) {
+          const offset = -perimDist + (i / (mullionsPerSide - 1)) * (perimDist * 2);
+          const positions = [
+            [offset, 2.3, -perimDist],
+            [offset, 2.3, perimDist],
+            [-perimDist, 2.3, offset],
+            [perimDist, 2.3, offset]
+          ];
+          for (let s = 0; s < 4; s++) {
+            _scratchVecA.set(positions[s][0], positions[s][1], positions[s][2]);
+            _scratchQuat.identity();
+            _scratchMat4.compose(_scratchVecA, _scratchQuat, _scratchScale);
+            mullions.setMatrixAt(mIdx, _scratchMat4);
+            mullions.setColorAt(mIdx, 0xffffff);
+            mIdx++;
+          }
+        }
+        mullions.updateInstances();
+        scene.add(mullions);
+
+        const towerCount = 64;
+        const baseTowers = new TW.InstancedMesh3D(this.shared.cityTowerGeom, this.shared.cityTowerMat, towerCount);
+        const upperTiers = new TW.InstancedMesh3D(this.shared.cityTowerGeom, this.shared.cityTowerMat, towerCount);
+        const crownBands = new TW.InstancedMesh3D(this.shared.windowStripGeom, this.shared.cityCrownMat, towerCount);
+        const spires = new TW.InstancedMesh3D(this.shared.rooftopSpireGeom, this.shared.steelBeamMat, towerCount);
+        const beacons = new TW.InstancedMesh3D(this.shared.aircraftBeaconGeom, this.shared.beaconRedMat, towerCount);
+
+        for (let i = 0; i < towerCount; i++) {
+          const ring = i < 28 ? 0 : (i < 48 ? 1 : 2);
+          const ringCount = ring === 0 ? 28 : (ring === 1 ? 20 : 16);
+          const idxInRing = ring === 0 ? i : (ring === 1 ? i - 28 : i - 48);
+
+          const angle = (idxInRing / ringCount) * Math.PI * 2 + ring * 0.23;
+          const dist = 76 + ring * 26 + ((i * 7) % 11);
+          const tx = Math.cos(angle) * dist;
+          const tz = Math.sin(angle) * dist;
+
+          const tw = 11 + ((i * 3) % 7) * 2.2;
+          const td = 11 + ((i * 5) % 7) * 2.2;
+          const th = 75 + ((i * 17) % 75) + ring * 18;
+          const baseCenterY = -42 + th * 0.42 - floorNum * 1.1;
+          const roofY = baseCenterY + th * 0.5;
+
+          _scratchVecA.set(tx, baseCenterY, tz);
+          _scratchQuat.identity();
+          _scratchVecB.set(tw, th, td);
+          _scratchMat4.compose(_scratchVecA, _scratchQuat, _scratchVecB);
+          baseTowers.setMatrixAt(i, _scratchMat4);
+          baseTowers.setColorAt(i, i % 3 === 0 ? 0xdbeafe : 0xffffff);
+
+          const uW = tw * 0.68;
+          const uD = td * 0.68;
+          const uH = 14 + (i % 4) * 5;
+          const uCenterY = roofY + uH * 0.5;
+          _scratchVecA.set(tx, uCenterY, tz);
+          _scratchVecB.set(uW, uH, uD);
+          _scratchMat4.compose(_scratchVecA, _scratchQuat, _scratchVecB);
+          upperTiers.setMatrixAt(i, _scratchMat4);
+          upperTiers.setColorAt(i, 0xe0f2fe);
+
+          const crownY = uCenterY + uH * 0.5 - 0.5;
+          _scratchVecA.set(tx, crownY, tz);
+          _scratchVecB.set(uW + 0.5, 0.85, uD + 0.5);
+          _scratchMat4.compose(_scratchVecA, _scratchQuat, _scratchVecB);
+          crownBands.setMatrixAt(i, _scratchMat4);
+          crownBands.setColorAt(i, i % 2 === 0 ? 0x38bdf8 : 0xfbbf24);
+
+          const spireH = 10 + (i % 5) * 4;
+          const spireBaseY = uCenterY + uH * 0.5;
+          _scratchVecA.set(tx, spireBaseY + spireH * 0.5, tz);
+          _scratchVecB.set(1.0, spireH, 1.0);
+          _scratchMat4.compose(_scratchVecA, _scratchQuat, _scratchVecB);
+          spires.setMatrixAt(i, _scratchMat4);
+          spires.setColorAt(i, 0x94a3b8);
+
+          _scratchVecA.set(tx, spireBaseY + spireH + 0.4, tz);
+          _scratchVecB.set(1.0, 1.0, 1.0);
+          _scratchMat4.compose(_scratchVecA, _scratchQuat, _scratchVecB);
+          beacons.setMatrixAt(i, _scratchMat4);
+          beacons.setColorAt(i, 0xff1e42);
+        }
+
+        baseTowers.updateInstances();
+        upperTiers.updateInstances();
+        crownBands.updateInstances();
+        spires.updateInstances();
+        beacons.updateInstances();
+
+        scene.add(baseTowers);
+        scene.add(upperTiers);
+        scene.add(crownBands);
+        scene.add(spires);
+        scene.add(beacons);
+        this.skylineMeshes.push(baseTowers, upperTiers, crownBands, spires, beacons);
+      }
+
+      _buildFloor(floorNum) {
+        this._cleanupFloor();
+
+        this.treasuresCollectedFloor = 0;
+        this.spottedThisFloor = false;
+        this.closeTimer = 3.0;
+        this.dashCooldown = 0;
+        this.dashActiveTimer = 0;
+        this.fireCooldown = 0;
+        this.recoilTimer = 0;
+        this.invulnTimer = 0.8;
+        this.walkCycle = 0;
+
+        const cam = new TW.Camera3D({
+          fov: 54,
+          aspect: window.innerWidth / Math.max(1, window.innerHeight),
+          near: 0.5,
+          far: 320
+        });
+
+        const scene = new TW.Scene3D({
+          camera: cam,
+          backgroundColor: 0x040814,
+          fog: true,
+          fogColor: 0x060c1d,
+          fogNear: 55,
+          fogFar: 195
+        });
+        scene.visionSensors = [];
+        scene.behaviorTrees = [];
+        scene.billboardTexts = this.billboards;
+        scene.ui3d = this.ui;
+
+        scene.reverbZones = [
+          new TW.ReverbZone3D({
+            shape: 'sphere',
+            center: new TW.Vector3(0, 0, 0),
+            radius: 100,
+            wetLevel: 0.35,
+            delayTime: 0.14,
+            feedback: 0.42,
+            dampingFreq: 3200
+          })
+        ];
+        this.scene = scene;
+
+        this._buildSkyscraperArchitecture(scene, floorNum);
+
+        const ambient = new TW.AmbientLight(0x7aa2d8, 0.65);
+        const dirLight = new TW.DirectionalLight(0xfff4e0, 1.25, new TW.Vector3(-0.45, -1.0, -0.35));
+        dirLight.shadowOrthoSize = 56;
+        scene.add(ambient);
+        scene.add(dirLight);
+
+        const roomCount = Math.min(9, 4 + Math.floor(floorNum * 0.7));
+        this.dungeon = TW.DungeonGenerator3D.generate({
+          seed: 1000 + floorNum * 7919,
+          width: 28,
+          depth: 28,
+          cellSize: 4.0,
+          roomCount,
+          minRoomSize: 3,
+          maxRoomSize: 5,
+          wallHeight: 4.2,
+          floorStep: 0.0,
+          floorMaterial: this.shared.floorMat,
+          wallMaterial: this.shared.wallMat
+        });
+        this.dungeon.addToScene(scene);
+
+        const cols = 28;
+        const rows = 28;
+        const cellSize = 4.0;
+        const halfW = (cols * cellSize) * 0.5;
+        const halfD = (rows * cellSize) * 0.5;
+        const grid = this.dungeon.grid;
+
+        const maxBeams = 260;
+        const hBeams = new TW.InstancedMesh3D(this.shared.hBeamColGeom, this.shared.steelBeamMat, maxBeams);
+        const girders = new TW.InstancedMesh3D(this.shared.ceilingGirderGeom, this.shared.steelBeamMat, maxBeams);
+        let bIdx = 0;
+        let gIdx = 0;
+
+        for (let z = 0; z < rows; z++) {
+          for (let x = 0; x < cols; x++) {
+            const cell = grid[z * cols + x];
+            if (cell === 0) continue;
+            const wx = x * cellSize - halfW;
+            const wz = z * cellSize - halfD;
+
+            if (x % 3 === 0 && z % 3 === 0 && bIdx < maxBeams) {
+              _scratchVecA.set(wx - 1.75, 2.2, wz - 1.75);
+              _scratchQuat.identity();
+              _scratchMat4.compose(_scratchVecA, _scratchQuat, _scratchScale);
+              hBeams.setMatrixAt(bIdx, _scratchMat4);
+              hBeams.setColorAt(bIdx, 0xffffff);
+              bIdx++;
+            }
+
+            if ((cell === 2 || (x % 2 === 0 && z % 2 === 0)) && gIdx < maxBeams) {
+              _scratchVecA.set(wx, 4.18, wz);
+              _scratchEuler.set(0, (x + z) % 2 === 0 ? 0 : Math.PI * 0.5, 0);
+              _scratchQuat.setFromEuler(_scratchEuler);
+              _scratchMat4.compose(_scratchVecA, _scratchQuat, _scratchScale);
+              girders.setMatrixAt(gIdx, _scratchMat4);
+              girders.setColorAt(gIdx, 0x94a3b8);
+              gIdx++;
+            }
+          }
+        }
+        hBeams.count = bIdx;
+        hBeams.updateInstances();
+        girders.count = gIdx;
+        girders.updateInstances();
+        scene.add(hBeams);
+        scene.add(girders);
+
+        const rooms = this.dungeon.rooms;
+        const maxPillars = rooms.length * 4;
+        const pillarInst = new TW.InstancedMesh3D(this.shared.pillarGeom, this.shared.pillarMat, maxPillars);
+        let pCount = 0;
+        for (let r = 0; r < rooms.length; r++) {
+          const rm = rooms[r];
+          if (rm.w < 4 || rm.d < 4) continue;
+          const corners = [
+            [rm.x + 0.6, rm.z + 0.6],
+            [rm.x + rm.w - 1.6, rm.z + 0.6],
+            [rm.x + 0.6, rm.z + rm.d - 1.6],
+            [rm.x + rm.w - 1.6, rm.z + rm.d - 1.6]
+          ];
+          for (let c = 0; c < corners.length && pCount < maxPillars; c++) {
+            const px = corners[c][0] * cellSize - halfW;
+            const pz = corners[c][1] * cellSize - halfD;
+            _scratchVecA.set(px, 2.1, pz);
+            _scratchQuat.identity();
+            _scratchMat4.compose(_scratchVecA, _scratchQuat, _scratchScale);
+            pillarInst.setMatrixAt(pCount, _scratchMat4);
+            pillarInst.setColorAt(pCount, 0xffffff);
+            pCount++;
+          }
+        }
+        pillarInst.count = pCount;
+        pillarInst.updateInstances();
+        scene.add(pillarInst);
+
+        // Bake NavGrid for Enemy A* Pathfinding
+        this.navGrid = new TW.NavGrid3D();
+        this.navGrid.bakeFromScene(scene, _navBounds, 1.0, 0.5, 1.6);
+
+        const sp = this.dungeon.spawnPoint;
+        this._buildElevator(scene, sp, floorNum);
+        this._buildPlayer(scene, sp);
+
+        this.playerTrail = new TW.Trail3D({
+          maxPoints: 32,
+          width: 0.72,
+          lifeTime: 0.34,
+          color: 0x00f0ff,
+          visible: false
+        });
+        scene.add(this.playerTrail);
+
+        this.particles = new TW.Particles3D(650, { gravity: -11.0, drag: 0.95 });
+        scene.add(this.particles);
+
+        this.ambientParticles = new TW.Particles3D(160, { gravity: 0.35, drag: 0.99 });
+        scene.add(this.ambientParticles);
+
+        for (let r = 1; r < rooms.length; r++) {
+          const room = rooms[r];
+          const rx = room.cx * cellSize - halfW;
+          const rz = room.cz * cellSize - halfD;
+
+          const ped = new TW.Entity3D(this.shared.pedestalGeom, this.shared.pedestalMat, { isStatic: true });
+          ped.position.set(rx, 0.22, rz);
+          ped.updateWorldMatrix(false);
+          scene.add(ped);
+
+          const isValuable = (floorNum >= 2 && r % 2 === 0) || floorNum % 6 === 0;
+          const tMat = isValuable ? this.shared.treasureCyanMat : this.shared.treasureGoldMat;
+          const tEnt = new TW.Entity3D(this.shared.treasureDiamondGeom, tMat, {
+            isStatic: true,
+            name: `treasure_${r}`,
+            tag: 'treasure'
+          });
+          tEnt.position.set(rx, 1.15, rz);
+
+          const ringEnt = new TW.Entity3D(this.shared.treasureCoreGeom, tMat);
+          ringEnt.rotation.x = Math.PI * 0.35;
+          tEnt.add(ringEnt);
+          tEnt.updateWorldMatrix(true);
+          scene.add(tEnt);
+
+          const tLight = new TW.PointLight(isValuable ? 0x00f5d4 : 0xffd700, 1.8, new TW.Vector3(rx, 2.4, rz), 7.5);
+          scene.add(tLight);
+
+          this.treasures.push({
+            entity: tEnt,
+            ring: ringEnt,
+            light: tLight,
+            value: isValuable ? 350 : 180,
+            collected: false,
+            phase: r * 1.4
+          });
+
+          if (isValuable) {
+            const gEnt = new TW.Entity3D(this.shared.glassGeom, this.shared.glassMat, {
+              isStatic: true,
+              mass: 6,
+              name: `glass_${r}`,
+              tag: 'glass',
+              collider: { type: 'aabb', halfExtents: new TW.Vector3(0.78, 0.98, 0.78) }
+            });
+            gEnt.position.set(rx, 1.15, rz);
+            gEnt.updateWorldMatrix(false);
+            scene.add(gEnt);
+            this.glassCases.push({ entity: gEnt, broken: false });
+          }
+
+          // Spawn Guard Mech at walkable room center offset
+          this._spawnEnemy(scene, rx, rz, r, floorNum);
+        }
+
+        if (this.treasures.length === 0) {
+          const ep = this.dungeon.exitPoint;
+          const tEnt = new TW.Entity3D(this.shared.treasureDiamondGeom, this.shared.treasureGoldMat, { isStatic: true, tag: 'treasure' });
+          tEnt.position.set(ep.x, 1.15, ep.z);
+          tEnt.updateWorldMatrix(false);
+          scene.add(tEnt);
+          this.treasures.push({ entity: tEnt, ring: null, light: null, value: 250, collected: false, phase: 0 });
+        }
+        this.treasuresTotalFloor = this.treasures.length;
+
+        cam.position.copy(this.player.position).add(_camOffset);
+        cam.lookAt(this.player.position);
+        dirLight.shadowTarget.copy(this.player.position);
+
+        this.game.setScene(scene);
+
+        // Start in EXPLORE immediately while doors animate open so player can move right away!
+        this.state = STATE.EXPLORE;
+        this.stateTimer = 0.65;
+        this.game.audio.playTone(880, 0.5, 'sine', 0.35, sp, 1318.5);
+        scene.tweens.to(this.elevator.doorLeft.position, { x: sp.x - 1.9 }, 0.55, { ease: 'easeOutCubic' });
+        scene.tweens.to(this.elevator.doorRight.position, { x: sp.x + 1.9 }, 0.55, { ease: 'easeOutCubic' });
+
+        this._spawnBillboard(sp.x, 2.8, sp.z, `FLOOR ${floorNum}F`, [0.35, 0.95, 1.0, 1.0], 1.5);
+        this._updateHUDText();
+      }
+
+      _buildPlayer(scene, sp) {
+        this.player = new TW.Entity3D(null, null, {
+          name: 'player',
+          tag: 'player',
+          collisionLayer: 2,
+          collisionMask: 1
+        });
+        this.player.position.set(sp.x, 0.85, sp.z);
+
+        // Hip / Pelvis Pivot
+        const pelvis = new TW.Entity3D(null, null);
+        pelvis.position.set(0, -0.05, 0);
+        this.player.add(pelvis);
+
+        // Left & Right Legs (Articulated Hip Joints)
+        const leftLegPivot = new TW.Entity3D(null, null);
+        leftLegPivot.position.set(-0.18, -0.1, 0);
+        pelvis.add(leftLegPivot);
+        const leftLegMesh = new TW.Entity3D(this.shared.limbLegGeom, this.shared.playerSuitMat);
+        leftLegMesh.position.set(0, -0.32, 0);
+        leftLegPivot.add(leftLegMesh);
+
+        const rightLegPivot = new TW.Entity3D(null, null);
+        rightLegPivot.position.set(0.18, -0.1, 0);
+        pelvis.add(rightLegPivot);
+        const rightLegMesh = new TW.Entity3D(this.shared.limbLegGeom, this.shared.playerSuitMat);
+        rightLegMesh.position.set(0, -0.32, 0);
+        rightLegPivot.add(rightLegMesh);
+
+        // Torso
+        const torso = new TW.Entity3D(this.shared.playerTorsoGeom, this.shared.playerSuitMat);
+        torso.position.set(0, 0.28, 0);
+        pelvis.add(torso);
+
+        // Flowing Phantom Cape
+        const capePivot = new TW.Entity3D(null, null);
+        capePivot.position.set(0, 0.34, -0.2);
+        capePivot.rotation.x = 0.18;
+        torso.add(capePivot);
+        const capeMesh = new TW.Entity3D(this.shared.capeGeom, this.shared.playerCapeMat);
+        capeMesh.position.set(0, -0.42, -0.04);
+        capePivot.add(capeMesh);
+
+        // Tech Scarf
+        const scarf = new TW.Entity3D(this.shared.scarfGeom, this.shared.playerScarfMat);
+        scarf.position.set(0, 0.38, 0);
+        torso.add(scarf);
+
+        // Head + Phantom Hat + Glowing Cyber Visor
+        const head = new TW.Entity3D(this.shared.playerHeadGeom, this.shared.playerSuitMat);
+        head.position.set(0, 0.65, 0);
+        torso.add(head);
+
+        const visor = new TW.Entity3D(this.shared.visorGeom, this.shared.playerVisorMat);
+        visor.position.set(0, 0.0, 0.25);
+        head.add(visor);
+
+        const hatBrim = new TW.Entity3D(this.shared.playerHatBrimGeom, this.shared.playerScarfMat);
+        hatBrim.position.set(0, 0.2, 0.02);
+        hatBrim.rotation.x = 0.08;
+        head.add(hatBrim);
+
+        const hatCrown = new TW.Entity3D(this.shared.playerHatCrownGeom, this.shared.playerSuitMat);
+        hatCrown.position.set(0, 0.14, 0);
+        hatBrim.add(hatCrown);
+
+        // Left Arm (Swings naturally while running)
+        const leftArmPivot = new TW.Entity3D(null, null);
+        leftArmPivot.position.set(-0.42, 0.28, 0);
+        torso.add(leftArmPivot);
+        const leftArmMesh = new TW.Entity3D(this.shared.limbArmGeom, this.shared.playerSuitMat);
+        leftArmMesh.position.set(0, -0.26, 0);
+        leftArmPivot.add(leftArmMesh);
+
+        // Right Arm + Plasma Blaster (Aims forward & recoils when firing)
+        const rightArmPivot = new TW.Entity3D(null, null);
+        rightArmPivot.position.set(0.42, 0.28, 0);
+        rightArmPivot.rotation.x = -Math.PI * 0.42;
+        torso.add(rightArmPivot);
+        const rightArmMesh = new TW.Entity3D(this.shared.limbArmGeom, this.shared.playerSuitMat);
+        rightArmMesh.position.set(0, -0.24, 0);
+        rightArmPivot.add(rightArmMesh);
+
+        const blaster = new TW.Entity3D(this.shared.blasterGeom, this.shared.playerScarfMat);
+        blaster.position.set(0, -0.52, 0.08);
+        rightArmPivot.add(blaster);
+
+        this.playerRig = {
+          pelvis,
+          torso,
+          head,
+          capePivot,
+          leftLegPivot,
+          rightLegPivot,
+          leftArmPivot,
+          rightArmPivot
+        };
+
+        this.player.updateWorldMatrix(true);
+        scene.add(this.player);
+
+        this.controller = new TW.CharacterController3D(this.player, scene.physics, {
+          radius: 0.42,
+          height: 1.6,
+          stepHeight: 0.4,
+          gravity: -25.0
+        });
+      }
+
+      _buildElevator(scene, sp, floorNum) {
+        const floor = new TW.Entity3D(this.shared.elevFloorGeom, this.shared.elevFloorLockedMat, {
+          isStatic: true,
+          name: 'elevator_floor'
+        });
+        floor.position.set(sp.x, 0.09, sp.z);
+        floor.updateWorldMatrix(false);
+        scene.add(floor);
+
+        const backWall = new TW.Entity3D(this.shared.elevWallGeom, this.shared.elevWallMat, { isStatic: true });
+        backWall.position.set(sp.x, 2.1, sp.z - 1.95);
+        backWall.updateWorldMatrix(false);
+        scene.add(backWall);
+
+        const header = new TW.Entity3D(this.shared.elevHeaderGeom, this.shared.pillarMat, { isStatic: true });
+        header.position.set(sp.x, 4.1, sp.z + 1.85);
+        header.updateWorldMatrix(false);
+        scene.add(header);
+
+        const doorLeft = new TW.Entity3D(this.shared.elevDoorGeom, this.shared.elevDoorMat, { isStatic: true });
+        doorLeft.position.set(sp.x - 0.95, 1.95, sp.z + 1.85);
+        doorLeft.updateWorldMatrix(false);
+        scene.add(doorLeft);
+
+        const doorRight = new TW.Entity3D(this.shared.elevDoorGeom, this.shared.elevDoorMat, { isStatic: true });
+        doorRight.position.set(sp.x + 0.95, 1.95, sp.z + 1.85);
+        doorRight.updateWorldMatrix(false);
+        scene.add(doorRight);
+
+        const elevLight = new TW.PointLight(0xf59e0b, 2.6, new TW.Vector3(sp.x, 3.3, sp.z), 12.0);
+        scene.add(elevLight);
+
+        const sign = new TW.BillboardText3D(this.game.renderer.gl, this.font, {
+          text: `▲ FLOOR ${floorNum}F ▲`,
+          position: new TW.Vector3(sp.x, 4.65, sp.z + 1.85),
+          scale: 0.018,
+          r: 1.0, g: 0.85, b: 0.3, a: 1.0,
+          mode: 'cylindrical'
+        });
+        this.billboards.push(sign);
+
+        this.elevator = {
+          center: new TW.Vector3(sp.x, 0, sp.z),
+          floor,
+          doorLeft,
+          doorRight,
+          light: elevLight,
+          unlocked: false
+        };
+      }
+
+      _findWalkableNear(wx, wz) {
+        const g = this.navGrid.worldToGrid(_scratchVecA.set(wx, 0, wz));
+        if (this.navGrid.walkable[g.r * this.navGrid.cols + g.c]) {
+          return this.navGrid.gridToWorld(g.c, g.r, new TW.Vector3());
+        }
+        for (let rad = 1; rad <= 4; rad++) {
+          for (let dr = -rad; dr <= rad; dr++) {
+            for (let dc = -rad; dc <= rad; dc++) {
+              const nc = g.c + dc;
+              const nr = g.r + dr;
+              if (nc >= 0 && nc < this.navGrid.cols && nr >= 0 && nr < this.navGrid.rows) {
+                if (this.navGrid.walkable[nr * this.navGrid.cols + nc]) {
+                  return this.navGrid.gridToWorld(nc, nr, new TW.Vector3());
+                }
+              }
+            }
+          }
+        }
+        return new TW.Vector3(wx, 0, wz);
+      }
+
+      _spawnEnemy(scene, roomCenterX, roomCenterZ, idx, floorNum) {
+        // Pick a guaranteed walkable patrol spot offset from the pedestal
+        const spawnSpot = this._findWalkableNear(roomCenterX + 2.0, roomCenterZ - 2.0);
+
+        const enemy = new TW.Entity3D(this.shared.enemyBodyGeom, this.shared.enemyBodyMat, {
+          name: `guard_${idx}`,
+          tag: 'enemy',
+          mass: 20,
+          isKinematic: true,
+          collider: { type: 'capsule', radius: 0.5, height: 1.6 }
+        });
+        enemy.position.set(spawnSpot.x, 0.9, spawnSpot.z);
+
+        // Articulated Turret Head + Glowing Scanner Eye
+        const head = new TW.Entity3D(this.shared.enemyHeadGeom, this.shared.enemyBodyMat);
+        head.position.set(0, 0.72, 0);
+        enemy.add(head);
+
+        const eye = new TW.Entity3D(this.shared.enemyEyeGeom, this.shared.enemyEyeMat);
+        eye.position.set(0, 0.02, 0.32);
+        head.add(eye);
+
+        // Articulated Mech Left & Right Claw Arms
+        const leftArmPivot = new TW.Entity3D(null, null);
+        leftArmPivot.position.set(-0.56, 0.35, 0);
+        enemy.add(leftArmPivot);
+        const leftShoulder = new TW.Entity3D(this.shared.enemyShoulderGeom, this.shared.enemyLimbMat);
+        leftArmPivot.add(leftShoulder);
+        const leftArm = new TW.Entity3D(this.shared.enemyArmGeom, this.shared.enemyLimbMat);
+        leftArm.position.set(0, -0.32, 0.12);
+        leftArm.rotation.x = -0.35;
+        leftArmPivot.add(leftArm);
+        const leftClaw = new TW.Entity3D(this.shared.enemyClawGeom, this.shared.enemyEyeMat);
+        leftClaw.position.set(0, -0.38, 0);
+        leftClaw.rotation.x = Math.PI;
+        leftArm.add(leftClaw);
+
+        const rightArmPivot = new TW.Entity3D(null, null);
+        rightArmPivot.position.set(0.56, 0.35, 0);
+        enemy.add(rightArmPivot);
+        const rightShoulder = new TW.Entity3D(this.shared.enemyShoulderGeom, this.shared.enemyLimbMat);
+        rightArmPivot.add(rightShoulder);
+        const rightArm = new TW.Entity3D(this.shared.enemyArmGeom, this.shared.enemyLimbMat);
+        rightArm.position.set(0, -0.32, 0.12);
+        rightArm.rotation.x = -0.35;
+        rightArmPivot.add(rightArm);
+        const rightClaw = new TW.Entity3D(this.shared.enemyClawGeom, this.shared.enemyEyeMat);
+        rightClaw.position.set(0, -0.38, 0);
+        rightClaw.rotation.x = Math.PI;
+        rightArm.add(rightClaw);
+
+        // Articulated Mech Strider Legs
+        const leftLegPivot = new TW.Entity3D(null, null);
+        leftLegPivot.position.set(-0.26, -0.45, 0);
+        enemy.add(leftLegPivot);
+        const leftLeg = new TW.Entity3D(this.shared.enemyLegGeom, this.shared.enemyLimbMat);
+        leftLeg.position.set(0, -0.25, 0);
+        leftLegPivot.add(leftLeg);
+
+        const rightLegPivot = new TW.Entity3D(null, null);
+        rightLegPivot.position.set(0.26, -0.45, 0);
+        enemy.add(rightLegPivot);
+        const rightLeg = new TW.Entity3D(this.shared.enemyLegGeom, this.shared.enemyLimbMat);
+        rightLeg.position.set(0, -0.25, 0);
+        rightLegPivot.add(rightLeg);
+
+        // Hover Thruster Halo Ring
+        const halo = new TW.Entity3D(this.shared.enemyRingGeom, this.shared.enemyRingMat);
+        halo.rotation.x = Math.PI * 0.5;
+        halo.position.set(0, -0.72, 0);
+        enemy.add(halo);
+
+        enemy.updateWorldMatrix(true);
+        scene.add(enemy);
+
+        const baseSpeed = Math.min(8.5, 4.3 + floorNum * 0.35);
+        const viewDist = Math.min(20.5, (13.0 + floorNum * 0.5) * this.stats.stealthFactor);
+        const fovH = Math.min(115, 85 + floorNum * 3);
+
+        const agent = new TW.NavAgent3D(enemy, this.navGrid, {
+          speed: baseSpeed * 0.65,
+          turnSpeed: 10.0,
+          heightOffset: 0.9
+        });
+        scene.add(agent);
+
+        const sensor = new TW.VisionSensor3D(enemy, {
+          fovHorizontal: fovH,
+          fovVertical: 45,
+          viewDistance: viewDist,
+          eyeOffset: new TW.Vector3(0, 0.65, 0),
+          awarenessRiseRate: 1.7,
+          awarenessDecayRate: 0.35,
+          coneOpacity: 0.28
+        });
+        sensor.autoTargets = [this.player];
+        scene.visionSensors.push(sensor);
+
+        const homePos = new TW.Vector3(spawnSpot.x, 0.9, spawnSpot.z);
+        const lastKnownPos = new TW.Vector3(spawnSpot.x, 0.9, spawnSpot.z);
+
+        const enemyObj = {
+          entity: enemy,
+          head,
+          halo,
+          leftArmPivot,
+          rightArmPivot,
+          leftLegPivot,
+          rightLegPivot,
+          agent,
+          sensor,
+          homePos,
+          lastKnownPos,
+          patrolTimer: 0.15 * idx,
+          repathTimer: 0,
+          stridePhase: idx * 1.1,
+          alertedShown: false,
+          stunTimer: 0
+        };
+
+        // Immediately start patrolling so guards are visibly moving on frame 1!
+        const initPatrol = this._findWalkableNear(
+          homePos.x + Math.cos(idx * 1.8) * 3.5,
+          homePos.z + Math.sin(idx * 1.8) * 3.5
+        );
+        agent.setDestination(initPatrol);
+
+        sensor.on('detected', () => {
+          this.spottedThisFloor = true;
+          if (!enemyObj.alertedShown) {
+            enemyObj.alertedShown = true;
+            this._spawnBillboard(enemy.position.x, 2.5, enemy.position.z, '！ALERT！', [1.0, 0.2, 0.28, 1.0], 1.4);
+            this.game.audio.playTone(640, 0.18, 'sawtooth', 0.32, enemy.position, 980);
+          }
+        });
+
+        sensor.on('lost', () => {
+          enemyObj.alertedShown = false;
+        });
+
+        const bt = new TW.BehaviorTree3D(
+          new TW.BehaviorTree3D.Selector([
+            // Branch 1: Player Detected -> Chase player directly + A* pathing
+            new TW.BehaviorTree3D.Sequence([
+              new TW.BehaviorTree3D.Condition(() => sensor.state === 'detected' && enemyObj.stunTimer <= 0),
+              new TW.BehaviorTree3D.Action((bb, dt) => {
+                lastKnownPos.copy(this.player.position);
+                agent.speed = baseSpeed;
+                enemyObj.repathTimer -= dt;
+                if (enemyObj.repathTimer <= 0 || !agent.isMoving) {
+                  enemyObj.repathTimer = 0.2;
+                  const targetNode = this._findWalkableNear(this.player.position.x, this.player.position.z);
+                  const found = agent.setDestination(targetNode);
+                  if (!found) {
+                    // Direct pursuit fallback if off-grid
+                    const dx = this.player.position.x - enemy.position.x;
+                    const dz = this.player.position.z - enemy.position.z;
+                    const d = Math.hypot(dx, dz);
+                    if (d > 0.2) {
+                      enemy.position.x += (dx / d) * baseSpeed * dt;
+                      enemy.position.z += (dz / d) * baseSpeed * dt;
+                      enemy.rotation.y = Math.atan2(dx, dz);
+                    }
+                  }
+                }
+                return TW.BTStatus.RUNNING;
+              })
+            ]),
+            // Branch 2: Suspicious / Investigating Last Known Position
+            new TW.BehaviorTree3D.Sequence([
+              new TW.BehaviorTree3D.Condition(() => (sensor.state === 'suspicious' || enemy.position.distanceTo(lastKnownPos) > 1.3) && enemyObj.stunTimer <= 0),
+              new TW.BehaviorTree3D.Action((bb, dt) => {
+                agent.speed = baseSpeed * 0.85;
+                enemyObj.repathTimer -= dt;
+                if (enemyObj.repathTimer <= 0 || !agent.isMoving) {
+                  enemyObj.repathTimer = 0.4;
+                  const targetNode = this._findWalkableNear(lastKnownPos.x, lastKnownPos.z);
+                  if (!agent.setDestination(targetNode)) {
+                    lastKnownPos.copy(enemy.position);
+                  }
+                }
+                return TW.BTStatus.RUNNING;
+              })
+            ]),
+            // Branch 3: Active Room & Corridor Patrol
+            new TW.BehaviorTree3D.Action((bb, dt) => {
+              if (enemyObj.stunTimer > 0) return TW.BTStatus.RUNNING;
+              agent.speed = baseSpeed * 0.58;
+              enemyObj.patrolTimer -= dt;
+              if (!agent.isMoving && enemyObj.patrolTimer <= 0) {
+                enemyObj.patrolTimer = 0.5 + Math.random() * 0.8;
+                // Pick another room or nearby corridor cell to patrol actively
+                const randRoom = this.dungeon.rooms[(Math.random() * this.dungeon.rooms.length) | 0];
+                const targetX = randRoom ? randRoom.cx * 4.0 - 56.0 + (Math.random() - 0.5) * 4.0 : homePos.x + (Math.random() - 0.5) * 8.0;
+                const targetZ = randRoom ? randRoom.cz * 4.0 - 56.0 + (Math.random() - 0.5) * 4.0 : homePos.z + (Math.random() - 0.5) * 8.0;
+                const walkableGoal = this._findWalkableNear(targetX, targetZ);
+                agent.setDestination(walkableGoal);
+              }
+              return TW.BTStatus.SUCCESS;
+            })
+          ])
+        );
+
+        scene.behaviorTrees.push(bt);
+        this.enemies.push(enemyObj);
+      }
+
+      _update(dt) {
+        if (!this.scene || !this.player) return;
+
+        if (this.state === STATE.UPGRADE_SELECT) {
+          if (this.game.input.isKeyPressed('Digit1')) this._applyUpgradeChoice(0);
+          else if (this.game.input.isKeyPressed('Digit2')) this._applyUpgradeChoice(1);
+          else if (this.game.input.isKeyPressed('Digit3')) this._applyUpgradeChoice(2);
+          return;
+        }
+
+        if (this.state === STATE.GAMEOVER) {
+          if (this.game.input.isKeyPressed('Space') || this.game.input.isKeyPressed('Enter')) {
+            this.startNewRun();
+          }
+          return;
+        }
+
+        if (this.dashCooldown > 0) this.dashCooldown = Math.max(0, this.dashCooldown - dt);
+        if (this.dashActiveTimer > 0) this.dashActiveTimer = Math.max(0, this.dashActiveTimer - dt);
+        if (this.fireCooldown > 0) this.fireCooldown = Math.max(0, this.fireCooldown - dt);
+        if (this.recoilTimer > 0) this.recoilTimer = Math.max(0, this.recoilTimer - dt);
+        if (this.invulnTimer > 0) this.invulnTimer = Math.max(0, this.invulnTimer - dt);
+
+        this.ambientDustTimer -= dt;
+        if (this.ambientDustTimer <= 0 && this.ambientParticles) {
+          this.ambientDustTimer = 0.08;
+          this.ambientParticles.emit(
+            this.player.position.x + (Math.random() - 0.5) * 26,
+            0.4 + Math.random() * 3.2,
+            this.player.position.z + (Math.random() - 0.5) * 26,
+            (Math.random() - 0.5) * 0.4,
+            0.25 + Math.random() * 0.35,
+            (Math.random() - 0.5) * 0.4,
+            2.4,
+            6.5,
+            Math.random() > 0.5 ? 0xfbbf24 : 0x38bdf8
+          );
+        }
+
+        this._updatePlayerControl(dt);
+        this._updateTreasures(dt);
+        this._updateBullets(dt);
+        this._updateEnemies(dt);
+        this._updateBillboards(dt);
+        this._updateCamera(dt);
+
+        if (this.state === STATE.ELEVATOR_CLOSING) {
+          const distToElev = Math.hypot(
+            this.player.position.x - this.elevator.center.x,
+            this.player.position.z - this.elevator.center.z
+          );
+
+          if (distToElev > 2.25) {
+            this.state = STATE.EXPLORE;
+            this.closeTimer = 3.0;
+            this._setCountdownVisible(false);
+            const sp = this.elevator.center;
+            this.scene.tweens.to(this.elevator.doorLeft.position, { x: sp.x - 1.9 }, 0.3);
+            this.scene.tweens.to(this.elevator.doorRight.position, { x: sp.x + 1.9 }, 0.3);
+          } else {
+            this.closeTimer -= dt;
+            this.alarmTimer -= dt;
+            if (this.alarmTimer <= 0) {
+              this.alarmTimer = 0.48;
+              this.game.audio.playTone(760, 0.12, 'triangle', 0.28, this.elevator.center, 920);
+            }
+            this.lblCountdown.text = `ELEVATOR CLOSING: ${Math.max(0, this.closeTimer).toFixed(1)}s`;
+
+            const progress = Math.max(0, Math.min(1, 1 - this.closeTimer / 3.0));
+            const offset = 1.9 - progress * 0.95;
+            this.elevator.doorLeft.position.x = this.elevator.center.x - offset;
+            this.elevator.doorRight.position.x = this.elevator.center.x + offset;
+
+            if (this.closeTimer <= 0) {
+              this._completeFloor();
+            }
+          }
+        }
+      }
+
+      _updatePlayerControl(dt) {
+        const input = this.game.input;
+
+        let moveX = 0;
+        let moveZ = 0;
+        if (input.isKeyDown('KeyW') || input.isKeyDown('ArrowUp')) moveZ -= 1;
+        if (input.isKeyDown('KeyS') || input.isKeyDown('ArrowDown')) moveZ += 1;
+        if (input.isKeyDown('KeyA') || input.isKeyDown('ArrowLeft')) moveX -= 1;
+        if (input.isKeyDown('KeyD') || input.isKeyDown('ArrowRight')) moveX += 1;
+
+        const len = Math.hypot(moveX, moveZ);
+        if (len > 0) {
+          moveX /= len;
+          moveZ /= len;
+        }
+
+        if ((input.isKeyPressed('ShiftLeft') || input.isKeyPressed('ShiftRight')) && this.dashCooldown <= 0 && len > 0) {
+          this.dashActiveTimer = 0.19;
+          this.dashCooldown = this.stats.dashCooldownMax;
+          this.invulnTimer = Math.max(this.invulnTimer, 0.24);
+          this.playerTrail.clear();
+          this.playerTrail.visible = true;
+          this.game.audio.playTone(280, 0.18, 'sine', 0.32, this.player.position, 740);
+          this.particles.emitBurst(18, this.player.position, 5.5, 0.4, 11, 0x00f0ff);
+        }
+
+        const currentSpeed = this.dashActiveTimer > 0 ? this.stats.dashSpeed : this.stats.moveSpeed;
+        _scratchVecA.set(moveX * currentSpeed, 0, moveZ * currentSpeed);
+        this.controller.move(_scratchVecA, dt);
+
+        // Full Articulated Phantom Thief Limb & Cape Animation
+        if (this.playerRig) {
+          const rig = this.playerRig;
+          if (len > 0) {
+            const cycleSpeed = this.dashActiveTimer > 0 ? 28.0 : 16.5;
+            this.walkCycle += dt * cycleSpeed;
+            const swing = Math.sin(this.walkCycle);
+            const bounce = Math.abs(Math.cos(this.walkCycle));
+
+            // Leg Stride
+            rig.leftLegPivot.rotation.x = swing * (this.dashActiveTimer > 0 ? 1.15 : 0.85);
+            rig.rightLegPivot.rotation.x = -swing * (this.dashActiveTimer > 0 ? 1.15 : 0.85);
+
+            // Left Arm Counter-Swing
+            rig.leftArmPivot.rotation.x = -swing * 0.75;
+
+            // Torso Dynamic Lean & Bounce
+            rig.pelvis.position.y = -0.05 + bounce * 0.11;
+            rig.torso.rotation.x = this.dashActiveTimer > 0 ? 0.48 : 0.18;
+            rig.torso.rotation.z = swing * 0.08;
+
+            // Flowing Cape Billow
+            rig.capePivot.rotation.x = (this.dashActiveTimer > 0 ? 1.15 : 0.58) + Math.sin(this.walkCycle * 1.5) * 0.15;
+          } else {
+            this.walkCycle += dt * 3.0;
+            const idleBreath = Math.sin(this.walkCycle);
+            rig.leftLegPivot.rotation.x *= 0.8;
+            rig.rightLegPivot.rotation.x *= 0.8;
+            rig.leftArmPivot.rotation.x = idleBreath * 0.08;
+            rig.pelvis.position.y = -0.05 + idleBreath * 0.025;
+            rig.torso.rotation.x *= 0.82;
+            rig.torso.rotation.z *= 0.82;
+            rig.capePivot.rotation.x = 0.18 + idleBreath * 0.05;
+          }
+
+          // Blaster Right Arm Aim & Firing Recoil Kickback
+          const recoilAngle = this.recoilTimer > 0 ? (this.recoilTimer / 0.14) * 0.45 : 0;
+          rig.rightArmPivot.rotation.x = -Math.PI * 0.44 - recoilAngle;
+
+          this.player.updateWorldMatrix(true);
+        }
+
+        if (this.dashActiveTimer > 0) {
+          this.playerTrail.addPoint(this.player.position);
+        } else if (this.playerTrail.visible && this.playerTrail._count === 0) {
+          this.playerTrail.visible = false;
+        }
+
+        if (len > 0 && this.dashActiveTimer <= 0) {
+          this.footstepTimer -= dt;
+          if (this.footstepTimer <= 0) {
+            this.footstepTimer = 0.26;
+            this.game.audio.playTone(120, 0.05, 'triangle', 0.08, this.player.position, 75);
+          }
+        }
+
+        // Mouse Aim Raycast
+        TW.Projector.screenToRay(
+          input.mouseX,
+          input.mouseY,
+          this.scene.camera,
+          this.canvas.clientWidth || window.innerWidth,
+          this.canvas.clientHeight || window.innerHeight,
+          _scratchRay
+        );
+        const hitPt = _scratchRay.intersectPlane(_groundPlane, _scratchVecB);
+        if (hitPt) {
+          const dx = hitPt.x - this.player.position.x;
+          const dz = hitPt.z - this.player.position.z;
+          if (dx * dx + dz * dz > 0.01) {
+            this.player.rotation.y = Math.atan2(dx, dz);
+            this.player.updateWorldMatrix(true);
+          }
+        }
+
+        if ((input.isMousePressed(0) || input.isKeyPressed('Space')) && this.fireCooldown <= 0) {
+          this._fireBlaster();
+        }
+      }
+
+      _fireBlaster() {
+        this.fireCooldown = this.stats.fireCooldownMax;
+        this.recoilTimer = 0.14;
+        const yaw = this.player.rotation.y;
+        const dirX = Math.sin(yaw);
+        const dirZ = Math.cos(yaw);
+
+        const muzzleX = this.player.position.x + dirX * 0.9;
+        const muzzleZ = this.player.position.z + dirZ * 0.9;
+
+        const bullet = new TW.Entity3D(this.shared.bulletGeom, this.shared.bulletMat, {
+          isStatic: true,
+          name: 'blaster_bolt'
+        });
+        bullet.position.set(muzzleX, 1.0, muzzleZ);
+        bullet.updateWorldMatrix(false);
+        this.scene.add(bullet);
+
+        const trail = new TW.Trail3D({
+          maxPoints: 16,
+          width: 0.34,
+          lifeTime: 0.16,
+          color: 0x00f0ff
+        });
+        this.scene.add(trail);
+
+        _scratchVecA.set(muzzleX, 1.0, muzzleZ);
+        this.particles.emitBurst(10, _scratchVecA, 4.5, 0.22, 10, 0x38bdf8);
+
+        this.bullets.push({
+          entity: bullet,
+          trail,
+          vx: dirX * 30.0,
+          vz: dirZ * 30.0,
+          life: 0.75
+        });
+
+        this.game.audio.playTone(820, 0.14, 'sawtooth', 0.28, this.player.position, 195);
+        this.scene.camera.shake3D(0.16, 0.12);
+
+        const alertRadius = 15.5 * this.stats.stealthFactor;
+        for (let i = 0; i < this.enemies.length; i++) {
+          const e = this.enemies[i];
+          if (e.entity.position.distanceTo(this.player.position) <= alertRadius) {
+            e.sensor.awareness = Math.min(1.0, e.sensor.awareness + 0.65);
+            e.lastKnownPos.copy(this.player.position);
+          }
+        }
+      }
+
+      _updateBullets(dt) {
+        for (let i = this.bullets.length - 1; i >= 0; i--) {
+          const b = this.bullets[i];
+          b.life -= dt;
+          b.entity.position.x += b.vx * dt;
+          b.entity.position.z += b.vz * dt;
+          b.entity.updateWorldMatrix(false);
+          if (b.trail) b.trail.addPoint(b.entity.position);
+
+          let destroyBullet = b.life <= 0;
+
+          if (!destroyBullet) {
+            _scratchVecA.set(b.vx, 0, b.vz);
+            const speed = _scratchVecA.length();
+            if (speed > 0) {
+              _scratchRay.origin.copy(b.entity.position);
+              _scratchRay.direction.copy(_scratchVecA).multiplyScalar(1 / speed);
+              const wallHit = this.scene.physics.raycast(_scratchRay, speed * dt + 0.25);
+              if (wallHit && wallHit.entity && wallHit.entity.name && wallHit.entity.name.startsWith('dungeon_wall')) {
+                this.particles.emitBurst(14, wallHit.point, 6.0, 0.35, 10, 0x00f0ff);
+                destroyBullet = true;
+              }
+            }
+          }
+
+          if (!destroyBullet) {
+            for (let g = this.glassCases.length - 1; g >= 0; g--) {
+              const gc = this.glassCases[g];
+              if (gc.broken) continue;
+              if (b.entity.position.distanceTo(gc.entity.position) < 1.2) {
+                gc.broken = true;
+                TW.Fracture3D.shatter(this.scene, gc.entity, b.entity.position, {
+                  cellCount: 14,
+                  explosionForce: 9.5,
+                  angularSpeed: 8.5
+                });
+                this.particles.emitBurst(28, gc.entity.position, 7.5, 0.55, 12, 0x7dd3fc);
+                this.game.audio.playNoise(0.32, 3400, 0.45, gc.entity.position);
+                this.scene.camera.shake3D(0.32, 0.22);
+
+                for (let k = 0; k < this.enemies.length; k++) {
+                  const e = this.enemies[k];
+                  if (e.entity.position.distanceTo(gc.entity.position) <= 18.5 * this.stats.stealthFactor) {
+                    e.sensor.awareness = 1.0;
+                    e.lastKnownPos.copy(gc.entity.position);
+                  }
+                }
+                if (!this.stats.bulletPierce) destroyBullet = true;
+                break;
+              }
+            }
+          }
+
+          if (!destroyBullet) {
+            for (let eIdx = this.enemies.length - 1; eIdx >= 0; eIdx--) {
+              const eObj = this.enemies[eIdx];
+              if (b.entity.position.distanceTo(eObj.entity.position) < 1.0) {
+                const hitPos = eObj.entity.position.clone();
+                TW.Fracture3D.shatter(this.scene, eObj.entity, b.entity.position, {
+                  cellCount: 14,
+                  explosionForce: 11.5,
+                  angularSpeed: 9.0
+                });
+                this.particles.emitBurst(36, hitPos, 9.0, 0.65, 15, 0xff2a55);
+                this.particles.emitBurst(18, hitPos, 6.0, 0.5, 12, 0xfbbf24);
+                this.game.audio.playNoise(0.38, 1150, 0.48, hitPos);
+                this.game.audio.playTone(135, 0.28, 'sawtooth', 0.38, hitPos, 42);
+                this.scene.camera.shake3D(0.4, 0.25);
+
+                const pts = Math.round(250 * this.multiplier);
+                this.score += pts;
+                this._spawnBillboard(hitPos.x, 2.2, hitPos.z, `TAKEDOWN +${pts}`, [1.0, 0.35, 0.48, 1.0], 1.25);
+                this._updateHUDText();
+
+                eObj.sensor.dispose();
+                const sIdx = this.scene.visionSensors.indexOf(eObj.sensor);
+                if (sIdx !== -1) this.scene.visionSensors.splice(sIdx, 1);
+                this.scene.remove(eObj.agent);
+                eObj.agent.dispose();
+                this.enemies.splice(eIdx, 1);
+
+                if (!this.stats.bulletPierce) destroyBullet = true;
+                break;
+              }
+            }
+          }
+
+          if (destroyBullet) {
+            b.entity.geometry = null;
+            b.entity.material = null;
+            this.scene.remove(b.entity);
+            if (b.trail) {
+              this.scene.remove(b.trail);
+              b.trail.dispose();
+            }
+            this.bullets.splice(i, 1);
+          }
+        }
+      }
+
+      _updateTreasures(dt) {
+        const time = performance.now() * 0.0035;
+
+        for (let i = 0; i < this.treasures.length; i++) {
+          const t = this.treasures[i];
+          if (t.collected) continue;
+
+          t.entity.rotation.y += 2.4 * dt;
+          t.entity.position.y = 1.15 + Math.sin(time + t.phase) * 0.18;
+          if (t.ring) {
+            t.ring.rotation.z += 3.2 * dt;
+          }
+          t.entity.updateWorldMatrix(true);
+
+          let protectedByGlass = false;
+          for (let g = 0; g < this.glassCases.length; g++) {
+            const gc = this.glassCases[g];
+            if (!gc.broken && gc.entity.position.distanceTo(t.entity.position) < 0.85) {
+              protectedByGlass = true;
+              break;
+            }
+          }
+          if (protectedByGlass) continue;
+
+          if (this.player.position.distanceTo(t.entity.position) < 1.3) {
+            t.collected = true;
+            t.entity.visible = false;
+            if (t.light) t.light.enabled = false;
+            this.treasuresCollectedFloor++;
+
+            const pts = Math.round(t.value * this.multiplier);
+            this.score += pts;
+            this.multiplier = Number((this.multiplier + 0.15).toFixed(2));
+
+            const freq = 440 * Math.pow(1.12, this.treasuresCollectedFloor);
+            this.game.audio.playTone(freq, 0.24, 'sine', 0.36, t.entity.position, freq * 1.48);
+            this.particles.emitBurst(24, t.entity.position, 6.5, 0.55, 14, 0xffd700);
+            this._spawnBillboard(t.entity.position.x, 2.1, t.entity.position.z, `GEM +${pts}`, [1.0, 0.9, 0.25, 1.0], 1.35);
+
+            if (!this.elevator.unlocked) {
+              this.elevator.unlocked = true;
+              this.elevator.floor.material = this.shared.elevFloorReadyMat;
+              this.elevator.light.setColor(0x10b981);
+              this._spawnBillboard(this.elevator.center.x, 2.8, this.elevator.center.z, 'ELEVATOR UNLOCKED!', [0.2, 1.0, 0.65, 1.0], 1.5);
+              this.game.audio.playTone(587.33, 0.32, 'triangle', 0.32, this.elevator.center, 880);
+            }
+
+            this._updateHUDText();
+          }
+        }
+
+        if (this.state === STATE.EXPLORE && this.elevator.unlocked) {
+          const distToElev = Math.hypot(
+            this.player.position.x - this.elevator.center.x,
+            this.player.position.z - this.elevator.center.z
+          );
+          if (distToElev <= 1.8) {
+            this.state = STATE.ELEVATOR_CLOSING;
+            this.closeTimer = 3.0;
+            this.alarmTimer = 0;
+            this._setCountdownVisible(true);
+          }
+        }
+      }
+
+      _updateEnemies(dt) {
+        const time = performance.now() * 0.006;
+        for (let i = 0; i < this.enemies.length; i++) {
+          const e = this.enemies[i];
+          const isChasing = e.sensor.state === 'detected';
+
+          // Articulated Security Mech Stride, Claw Swing & Scanner Head Animation
+          e.stridePhase += dt * (isChasing ? 18.0 : 9.5);
+          const legSwing = Math.sin(e.stridePhase);
+
+          if (e.leftLegPivot && e.rightLegPivot) {
+            e.leftLegPivot.rotation.x = legSwing * (isChasing ? 0.75 : 0.45);
+            e.rightLegPivot.rotation.x = -legSwing * (isChasing ? 0.75 : 0.45);
+          }
+          if (e.leftArmPivot && e.rightArmPivot) {
+            e.leftArmPivot.rotation.x = (isChasing ? -0.75 : -0.2) - legSwing * 0.45;
+            e.rightArmPivot.rotation.x = (isChasing ? -0.75 : -0.2) + legSwing * 0.45;
+          }
+          if (e.halo) {
+            e.halo.rotation.z += (isChasing ? 7.0 : 3.2) * dt;
+            e.halo.position.y = -0.72 + Math.sin(time + i) * 0.04;
+          }
+          if (e.head && e.sensor.state === 'idle') {
+            e.head.rotation.y = Math.sin(time * 0.55 + i * 1.7) * 0.55;
+          } else if (e.head) {
+            e.head.rotation.y = 0;
+          }
+          e.entity.updateWorldMatrix(true);
+
+          if (e.stunTimer > 0) {
+            e.stunTimer -= dt;
+            continue;
+          }
+
+          const dist = e.entity.position.distanceTo(this.player.position);
+          if (dist < 1.18 && this.invulnTimer <= 0) {
+            if (this.stats.shieldCharges > 0) {
+              this.stats.shieldCharges--;
+              this.invulnTimer = 1.2;
+              e.stunTimer = 2.0;
+              this.particles.emitBurst(26, this.player.position, 7.5, 0.55, 13, 0x38bdf8);
+              this.game.audio.playTone(540, 0.25, 'sine', 0.4, this.player.position, 220);
+              this._spawnBillboard(this.player.position.x, 2.3, this.player.position.z, 'SHIELD DEFLECT!', [0.3, 0.88, 1.0, 1.0], 1.25);
+            } else {
+              this.hp = Math.max(0, this.hp - 34);
+              this.hpBar.setValue(this.hp);
+              this.invulnTimer = 1.1;
+              e.stunTimer = 0.8;
+              this.scene.camera.shake3D(0.6, 0.32);
+              this.particles.emitBurst(26, this.player.position, 7.0, 0.5, 13, 0xff1e42);
+              this.game.audio.playNoise(0.28, 850, 0.48, this.player.position);
+              this.game.audio.playTone(150, 0.32, 'sawtooth', 0.42, this.player.position, 52);
+              this._spawnBillboard(this.player.position.x, 2.3, this.player.position.z, '-34 SUIT HP', [1.0, 0.22, 0.28, 1.0], 1.3);
+
+              if (this.hp <= 0) {
+                this._triggerGameOver();
+                return;
+              }
+            }
+          }
+        }
+      }
+
+      _completeFloor() {
+        this._setCountdownVisible(false);
+        this.invulnTimer = 999;
+
+        if (!this.spottedThisFloor) {
+          const ghostBonus = Math.round(500 * this.multiplier);
+          this.score += ghostBonus;
+          this.game.audio.playTone(1046.5, 0.38, 'sine', 0.36, null, 1567.98);
+        }
+
+        this.score += Math.round(250 * this.floor * this.multiplier);
+        this.multiplier = Number((1.0 + this.floor * 0.2 + this.stats.scoreBonusMult).toFixed(2));
+        this._updateHUDText();
+
+        this.state = STATE.UPGRADE_SELECT;
+        this.upgradeButtons[0].text = '[1] PLASMA MOD\nPIERCE + RAPID FIRE';
+        this.upgradeButtons[1].text = '[2] PHANTOM SUIT\n+18% SPD & -22% VISION';
+        this.upgradeButtons[2].text = '[3] VIP HEIST\n+0.5x MULT & +40 HP';
+        this._setUpgradeVisible(true);
+      }
+
+      _applyUpgradeChoice(idx) {
+        if (this.state !== STATE.UPGRADE_SELECT) return;
+
+        if (idx === 0) {
+          this.stats.bulletPierce = true;
+          this.stats.fireCooldownMax = Math.max(0.15, this.stats.fireCooldownMax * 0.72);
+        } else if (idx === 1) {
+          this.stats.moveSpeed *= 1.18;
+          this.stats.dashCooldownMax = Math.max(0.55, this.stats.dashCooldownMax * 0.75);
+          this.stats.stealthFactor *= 0.78;
+        } else if (idx === 2) {
+          this.stats.scoreBonusMult += 0.5;
+          this.multiplier = Number((this.multiplier + 0.5).toFixed(2));
+          this.hp = Math.min(this.maxHp, this.hp + 40);
+          this.hpBar.setValue(this.hp);
+          this.stats.shieldCharges = 1;
+        }
+
+        this.game.audio.playTone(660, 0.28, 'triangle', 0.36, null, 1046.5);
+        this._setUpgradeVisible(false);
+        this.floor++;
+        this._buildFloor(this.floor);
+      }
+
+      _triggerGameOver() {
+        this.state = STATE.GAMEOVER;
+        this._setCountdownVisible(false);
+        this._setUpgradeVisible(false);
+
+        if (this.score > this.bestScore) {
+          this.bestScore = this.score;
+          localStorage.setItem(STORAGE_BEST_KEY, String(this.bestScore));
+        }
+
+        this.lblGameOverStats.text =
+          `HIGHEST FLOOR: ${this.floor}F\n` +
+          `FINAL SCORE: ${this.score}\n` +
+          `ALL-TIME BEST: ${this.bestScore}`;
+        this._setGameOverVisible(true);
+        this.game.audio.playTone(180, 0.65, 'sawtooth', 0.45, null, 42);
+      }
+
+      _spawnBillboard(x, y, z, text, color, lifetime = 1.1) {
+        const gl = this.game.renderer.gl;
+        const bb = new TW.BillboardText3D(gl, this.font, {
+          text,
+          position: new TW.Vector3(x, y, z),
+          velocity: new TW.Vector3(0, 1.45, 0),
+          scale: 0.022,
+          r: color[0],
+          g: color[1],
+          b: color[2],
+          a: color[3],
+          lifetime,
+          depthTest: false
+        });
+        this.billboards.push(bb);
+      }
+
+      _updateBillboards(dt) {
+        for (let i = this.billboards.length - 1; i >= 0; i--) {
+          const bb = this.billboards[i];
+          if (!bb.visible) {
+            bb.dispose();
+            this.billboards.splice(i, 1);
+          }
+        }
+      }
+
+      _updateCamera(dt) {
+        const cam = this.scene.camera;
+        _camDesired.copy(this.player.position).add(_camOffset);
+        const lerpFactor = Math.min(1.0, dt * 8.5);
+        cam.position.lerp(_camDesired, lerpFactor);
+        _camLookDesired.copy(this.player.position);
+        cam.target.lerp(_camLookDesired, lerpFactor);
+        cam.updateMatrices();
+      }
+
+      _updateHUDText() {
+        this.lblFloor.text = `SKYSCRAPER ${this.floor}F`;
+        this.lblScore.text = `SCORE: ${this.score}`;
+        this.lblMult.text = `x${this.multiplier.toFixed(1)}`;
+        const status = this.elevator && this.elevator.unlocked ? 'ELEVATOR OPEN!' : 'GET 1+ GEM';
+        this.lblTreasure.text = `VAULT LOOT: ${this.treasuresCollectedFloor}/${this.treasuresTotalFloor} (${status})`;
+        this.lblTreasure.color = this.elevator && this.elevator.unlocked
+          ? [0.25, 1.0, 0.65, 1.0]
+          : [1.0, 0.72, 0.25, 1.0];
+      }
+
+      _setCountdownVisible(v) {
+        this.panelCountdown.visible = v;
+        this.lblCountdown.visible = v;
+      }
+
+      _setUpgradeVisible(v) {
+        this.panelUpgrade.visible = v;
+        this.lblUpgradeTitle.visible = v;
+        for (let i = 0; i < 3; i++) this.upgradeButtons[i].visible = v;
+      }
+
+      _setGameOverVisible(v) {
+        this.panelGameOver.visible = v;
+        this.lblGameOverTitle.visible = v;
+        this.lblGameOverStats.visible = v;
+        this.btnRetry.visible = v;
+      }
+    }
+
+    // ============================================================================
+    // BOOTSTRAP ON DOM READY
+    // ============================================================================
+    window.addEventListener('DOMContentLoaded', () => {
+      const canvas = document.getElementById('game-canvas');
+      new TowerHeistGame(canvas);
+    });
+  </script>
+</body>
+</html>
